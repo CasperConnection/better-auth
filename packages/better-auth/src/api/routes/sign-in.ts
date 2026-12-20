@@ -1,6 +1,7 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import type { User } from "@better-auth/core/db";
+import { getEnvVar } from "@better-auth/core/env";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import {
 	additionalAuthorizationParamsSchema,
@@ -536,10 +537,25 @@ export const signInEmail = <O extends BetterAuthOptions>() =>
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 			}
 			assertPasswordNotTooLong(ctx, password);
+			const userLookupStartedAt = performance.now();
 			const userRecord = await ctx.context.internalAdapter.findUserByEmail(
 				email.toLowerCase(),
 				{ includeAccounts: true },
 			);
+			const userLookupMs = performance.now() - userLookupStartedAt;
+			const avgUserLookupMs = Number(getEnvVar("AVG_USER_LOOKUP_MS"));
+			const remainingUserLookupMs = avgUserLookupMs - userLookupMs;
+			if (Number.isFinite(remainingUserLookupMs) && remainingUserLookupMs > 0) {
+				await new Promise((resolve) =>
+					setTimeout(resolve, remainingUserLookupMs),
+				);
+				// setTimeout has millisecond resolution and can fire early, so
+				// wait out the remainder to make every lookup take at least
+				// AVG_USER_LOOKUP_MS regardless of the SELECT duration.
+				while (performance.now() - userLookupStartedAt < avgUserLookupMs) {
+					// noop delay
+				}
+			}
 			const credentialAccount = userRecord?.accounts.find(
 				(account) =>
 					account.providerId === "credential" &&
