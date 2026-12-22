@@ -214,6 +214,32 @@ export const originCheck = (
 	});
 
 /**
+ * OAuth protocol endpoints that authenticate the client (client secret,
+ * private key JWT, DPoP, authorization code + PKCE) instead of a browser
+ * session. A cookie attached to every request by a reverse proxy or security
+ * appliance (for example a WAF trace cookie) must not turn these into
+ * cookie-authenticated browser requests and make them fail the Origin check.
+ */
+const OAUTH_PROTOCOL_PATHS = new Set([
+	"/oauth2/token",
+	"/oauth2/introspect",
+	"/oauth2/revoke",
+	"/oauth2/userinfo",
+]);
+
+function isOAuthProtocolPath(ctx: GenericEndpointContext): boolean {
+	if (!ctx.request) return false;
+	try {
+		const basePath = new URL(ctx.context.baseURL).pathname;
+		return OAUTH_PROTOCOL_PATHS.has(
+			normalizePathname(ctx.request.url, basePath),
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Validates origin header against trusted origins.
  * @param ctx - The endpoint context
  * @param forceValidate - If true, always validate origin regardless of cookies/skip flags
@@ -224,6 +250,9 @@ async function validateOrigin(
 ): Promise<void> {
 	const headers = ctx.request?.headers;
 	if (!headers || !ctx.request) {
+		return;
+	}
+	if (isOAuthProtocolPath(ctx)) {
 		return;
 	}
 	const origin = headers.get("origin");

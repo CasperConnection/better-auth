@@ -746,6 +746,65 @@ describe("origin check middleware", async () => {
 		const arrayRes = await auth.handler(duplicateQueryRequest);
 		expect(arrayRes.status).toBe(400);
 	});
+
+	it("does not require an Origin on OAuth protocol endpoints when a proxy cookie is present", async () => {
+		const { auth } = await getTestInstance({
+			trustedOrigins: ["http://localhost:3000"],
+			advanced: {
+				disableCSRFCheck: false,
+				disableOriginCheck: false,
+			},
+			plugins: [
+				{
+					id: "oauth-protocol",
+					endpoints: {
+						token: createAuthEndpoint(
+							"/oauth2/token",
+							{
+								method: "POST",
+								body: z.object({ grant_type: z.string() }),
+							},
+							async (c) => c.json({ grant_type: c.body.grant_type }),
+						),
+					},
+				},
+			],
+		});
+
+		// A WAF/proxy trace cookie is attached to every request, but the token
+		// endpoint authenticates the OAuth client, not a browser session.
+		const tokenResponse = await auth.handler(
+			new Request("http://localhost:3000/api/auth/oauth2/token", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: "waf_trace=abc",
+				},
+				body: JSON.stringify({ grant_type: "client_credentials" }),
+			}),
+		);
+		expect(tokenResponse.status).toBe(200);
+		expect(await tokenResponse.json()).toEqual({
+			grant_type: "client_credentials",
+		});
+
+		// The exemption is limited to the OAuth protocol endpoints: other POST
+		// routes still require a trusted Origin once a cookie is present.
+		const signInResponse = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-in/email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: "waf_trace=abc",
+				},
+				body: JSON.stringify({
+					email: "test@test.com",
+					password: "password",
+				}),
+			}),
+		);
+		expect(signInResponse.status).toBe(403);
+	});
 });
 
 describe("trusted origins with baseURL inferred from request", async () => {

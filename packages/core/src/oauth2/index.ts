@@ -79,6 +79,14 @@ export {
 	refreshAccessTokenRequest,
 } from "./refresh-access-token";
 export type {
+	SameHostRedirectOptions,
+	SameHostRedirectPolicy,
+} from "./reject-redirects";
+export {
+	fetchRefusingRedirects,
+	fetchSameHostRedirects,
+} from "./reject-redirects";
+export type {
 	TokenEndpointAuth,
 	TokenEndpointAuthMethod,
 	TokenEndpointRequestContext,

@@ -5936,6 +5936,195 @@ describe("oauth2", async () => {
 		});
 	});
 
+	describe("discovery through a redirecting security appliance", () => {
+		let server: ReturnType<typeof createServer>;
+		let url = "";
+		let cookieOnDiscovery = "";
+		let cookieOnJwks = "";
+		let cookieOnUserInfo = "";
+		let privateKey: CryptoKey;
+		let jwks: { keys: JWK[] };
+
+		const providerConfig = () => ({
+			plugins: [
+				genericOAuth({
+					config: [
+						{
+							providerId: "appliance-idp",
+							clientId: "appliance-client",
+							clientSecret: "appliance-secret",
+							discoveryUrl: `${url}/start`,
+						},
+					],
+				}),
+			],
+		});
+
+		beforeAll(async () => {
+			const keys = await generateKeyPair("RS256");
+			privateKey = keys.privateKey;
+			const jwk = await exportJWK(keys.publicKey);
+			jwks = { keys: [{ ...jwk, kid: "appliance", alg: "RS256" }] };
+
+			server = createServer((req, res) => {
+				const path = (req.url ?? "/").split("?")[0];
+				if (path === "/start") {
+					res.writeHead(302, {
+						location: `${url}/.well-known/openid-configuration`,
+						"set-cookie": "trace=waf123; Path=/; HttpOnly",
+					});
+					res.end();
+					return;
+				}
+				if (path === "/.well-known/openid-configuration") {
+					cookieOnDiscovery = req.headers.cookie ?? "";
+					if (!cookieOnDiscovery.includes("trace=waf123")) {
+						res.writeHead(403);
+						res.end();
+						return;
+					}
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(
+						JSON.stringify({
+							issuer: url,
+							authorization_endpoint: `${url}/authorize`,
+							token_endpoint: `${url}/token`,
+							userinfo_endpoint: `${url}/userinfo-start`,
+							jwks_uri: `${url}/jwks-start`,
+							id_token_signing_alg_values_supported: ["RS256"],
+						}),
+					);
+					return;
+				}
+				if (path === "/userinfo-start") {
+					res.writeHead(302, {
+						location: `${url}/userinfo`,
+						"set-cookie": "trace=waf123; Path=/",
+					});
+					res.end();
+					return;
+				}
+				if (path === "/userinfo") {
+					cookieOnUserInfo = req.headers.cookie ?? "";
+					if (!cookieOnUserInfo.includes("trace=waf123")) {
+						res.writeHead(403);
+						res.end();
+						return;
+					}
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(
+						JSON.stringify({
+							sub: "appliance-user",
+							email: "appliance@test.com",
+							email_verified: true,
+							name: "Appliance",
+						}),
+					);
+					return;
+				}
+				if (path === "/jwks-start") {
+					res.writeHead(302, {
+						location: `${url}/jwks`,
+						"set-cookie": "trace=waf123; Path=/",
+					});
+					res.end();
+					return;
+				}
+				if (path === "/jwks") {
+					cookieOnJwks = req.headers.cookie ?? "";
+					if (!cookieOnJwks.includes("trace=waf123")) {
+						res.writeHead(403);
+						res.end();
+						return;
+					}
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(JSON.stringify(jwks));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>((resolve) =>
+				server.listen(0, "127.0.0.1", resolve),
+			);
+			const { port } = server.address() as AddressInfo;
+			url = `http://127.0.0.1:${port}`;
+		});
+
+		afterAll(async () => {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		});
+
+		it("follows a same-host discovery redirect and sends the trace cookie", async () => {
+			const { auth } = await getTestInstance(providerConfig(), {
+				disableTestUser: true,
+			});
+
+			const providerIds = (await auth.$context).socialProviders.map(
+				(provider) => provider.id,
+			);
+			expect(providerIds).toContain("appliance-idp");
+			expect(cookieOnDiscovery).toContain("trace=waf123");
+		});
+
+		it("verifies an id_token against a JWKS behind a same-host redirect", async () => {
+			const { client } = await getTestInstance(providerConfig(), {
+				disableTestUser: true,
+			});
+			const token = await new SignJWT({
+				email: "appliance@test.com",
+				email_verified: true,
+				name: "Appliance",
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "appliance" })
+				.setSubject("appliance-user")
+				.setIssuer(url)
+				.setAudience("appliance-client")
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+
+			const res = await client.signIn.social({
+				provider: "appliance-idp",
+				idToken: { token },
+			});
+
+			expect(res.error).toBeNull();
+			expect(res.data).toMatchObject({ token: expect.any(String) });
+			expect(cookieOnJwks).toContain("trace=waf123");
+		});
+
+		it("fetches userinfo through a same-host redirect", async () => {
+			const { auth } = await getTestInstance(providerConfig(), {
+				disableTestUser: true,
+			});
+			const provider = (await auth.$context).socialProviders.find(
+				(p) => p.id === "appliance-idp",
+			);
+			// No email claim, so identity resolution falls back to userinfo.
+			const token = await new SignJWT({ name: "Appliance" })
+				.setProtectedHeader({ alg: "RS256", kid: "appliance" })
+				.setSubject("appliance-user")
+				.setIssuer(url)
+				.setAudience("appliance-client")
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+
+			const result = await provider?.getUserInfo({
+				idToken: token,
+				accessToken: "appliance-access-token",
+				refreshToken: undefined,
+			});
+
+			expect(result?.user).toMatchObject({
+				email: "appliance@test.com",
+				name: "Appliance",
+			});
+			expect(cookieOnUserInfo).toContain("trace=waf123");
+		});
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11404
 	 */
