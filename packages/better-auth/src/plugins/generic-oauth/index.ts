@@ -1,6 +1,6 @@
 import type { AuthContext, BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
-import { APIError } from "@better-auth/core/error";
+import { APIError, BetterAuthError } from "@better-auth/core/error";
 import type {
 	OAuth2Tokens,
 	OAuthIdTokenConfig,
@@ -10,14 +10,20 @@ import type {
 import {
 	applyDefaultAccessTokenExpiry,
 	createAuthorizationURL,
+	fetchRefusingRedirects,
+	fetchSameHostRedirects,
 	parseStringBoolean,
 	refreshAccessToken,
 	validateAuthorizationCode,
 	verifyProviderIdToken,
 } from "@better-auth/core/oauth2";
+import type {
+	BetterFetchOption,
+	BetterFetchResponse,
+} from "@better-fetch/fetch";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWTPayload } from "jose";
-import { createRemoteJWKSet, decodeJwt } from "jose";
+import { createRemoteJWKSet, customFetch, decodeJwt } from "jose";
 import { PACKAGE_VERSION } from "../../version";
 import { GENERIC_OAUTH_ERROR_CODES } from "./error-codes";
 import type {
@@ -124,56 +130,49 @@ async function fetchDiscovery(
 ): Promise<DiscoveryDocument | null> {
 	// betterFetch's `timeout` stops at the response headers; a signal also bounds the body.
 	const signal = timeout ? AbortSignal.timeout(timeout) : undefined;
-	let target = url;
-	for (let hop = 0; ; hop++) {
-		const redirect: { location?: string | null } = {};
-		const result = await betterFetch<DiscoveryDocument>(target, {
-			method: "GET",
-			headers,
-			// Fetch forwards custom headers across cross-origin redirects, so
-			// redirects are followed here, and only within the configured origin.
-			redirect: headers ? "manual" : undefined,
-			signal,
-			onError: ({ response }) => {
-				if (response.status >= 300 && response.status < 400) {
-					redirect.location = response.headers.get("location");
-				}
-			},
-		});
-		if (headers && redirect.location) {
-			const next = new URL(redirect.location, target);
-			if (next.origin !== new URL(url).origin) {
-				throw new Error(
-					`discovery redirected to ${next.origin}; with discoveryHeaders set, only same-origin redirects are followed. Set discoveryUrl to the final URL.`,
-				);
-			}
-			if (hop >= MAX_DISCOVERY_REDIRECTS) {
-				throw new Error(
-					`discovery redirected more than ${MAX_DISCOVERY_REDIRECTS} times. Set discoveryUrl to the final URL.`,
-				);
-			}
-			target = next.href;
-			continue;
-		}
-		// A browser runtime hides the redirect target behind an opaque status 0.
-		if (headers && result.error?.status === 0) {
+	const request: BetterFetchOption = { method: "GET", headers, signal };
+
+	let result: BetterFetchResponse<DiscoveryDocument>;
+	if (headers) {
+		// With custom headers, only same-origin redirects are followed so the
+		// headers are never sent to another origin.
+		try {
+			result = await fetchRefusingRedirects<DiscoveryDocument>(url, request, {
+				match: "origin",
+				maxRedirects: MAX_DISCOVERY_REDIRECTS,
+			});
+		} catch (error) {
+			if (!(error instanceof BetterAuthError)) throw error;
 			throw new Error(
-				"discovery redirected; with discoveryHeaders set, set discoveryUrl to the final URL.",
+				"discovery redirected; with discoveryHeaders set, only same-origin redirects are followed. Set discoveryUrl to the final URL.",
+				{ cause: error },
 			);
 		}
-		if (result.error || !result.data) {
+	} else {
+		try {
+			// Same-host redirects (e.g. a security appliance answering with a
+			// trace cookie in Set-Cookie) are followed and the cookie sent back.
+			result = await fetchRefusingRedirects<DiscoveryDocument>(url, request);
+		} catch (error) {
+			if (!(error instanceof BetterAuthError)) throw error;
+			// A redirect to another host keeps being followed by the platform
+			// fetch, as before, without custom headers or cookies across hosts.
+			result = await betterFetch<DiscoveryDocument>(url, request);
+		}
+	}
+
+	if (result.error || !result.data) {
+		return null;
+	}
+	// Validate the issuer is a syntactically valid URL
+	if (result.data.issuer) {
+		try {
+			new URL(result.data.issuer);
+		} catch {
 			return null;
 		}
-		// Validate the issuer is a syntactically valid URL
-		if (result.data.issuer) {
-			try {
-				new URL(result.data.issuer);
-			} catch {
-				return null;
-			}
-		}
-		return result.data;
 	}
+	return result.data;
 }
 
 async function fetchUserInfo(
@@ -209,7 +208,7 @@ async function fetchUserInfo(
 		return null;
 	}
 
-	const userInfo = await betterFetch<{
+	const userInfo = await fetchRefusingRedirects<{
 		id?: string | number | null | undefined;
 		email: string;
 		sub?: string | number | null | undefined;
@@ -221,8 +220,8 @@ async function fetchUserInfo(
 		headers: {
 			Authorization: `Bearer ${tokens.accessToken}`,
 		},
-	});
-	if (userInfo.error || !userInfo.data) {
+	}).catch(() => null);
+	if (!userInfo || userInfo.error || !userInfo.data) {
 		return null;
 	}
 	return {
@@ -312,10 +311,18 @@ export const genericOAuth = <const ID extends string>(
 								? c.discoveryHeaders
 								: undefined;
 						idTokenConfig = {
-							jwks: createRemoteJWKSet(
-								jwksUrl,
-								jwksHeaders && { headers: jwksHeaders },
-							),
+							jwks: createRemoteJWKSet(jwksUrl, {
+								...(jwksHeaders && { headers: jwksHeaders }),
+								// jose fetches with `redirect: "manual"` and rejects any
+								// non-200, so a same-host redirect from a security
+								// appliance (with a trace cookie) would fail verification.
+								[customFetch]: (url, init) =>
+									fetchSameHostRedirects(
+										url,
+										init,
+										jwksHeaders ? { match: "origin" } : undefined,
+									),
+							}),
 							issuer: discovered.issuer,
 							audience: c.clientId,
 							algorithms: isOidc ? signingAlgs : undefined,

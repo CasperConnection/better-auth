@@ -12,16 +12,24 @@ import {
 
 /**
  * Drives the real network stack (undici / betterFetch / jose) against a real
- * loopback server that 302-redirects to an "internal" endpoint. Proves the
- * control behaviorally: the request is rejected AND the redirect target is never
- * connected to. A mocked fetch cannot prove the second part, because there is no
- * real second request to observe.
+ * loopback server. Proves two controls behaviorally:
+ *
+ * - a redirect to a different host is rejected AND the target is never
+ *   connected to (a mocked fetch cannot prove the second part);
+ * - a same-host redirect (as a security appliance in front of the provider
+ *   issues, with a trace cookie in Set-Cookie) is followed, replaying the POST
+ *   body and sending the cookies back.
  */
-describe("server-side OAuth fetches never follow a redirect to an internal host", () => {
+describe("server-side OAuth redirects", () => {
 	let server: Server;
 	let baseUrl: string;
+	let redirectHostUrl: string;
 	let internalHit = false;
 	let signedToken: string;
+	let applianceStep2Cookie = "";
+	let applianceFinalMethod = "";
+	let applianceFinalBody = "";
+	let applianceFinalCookie = "";
 
 	beforeAll(async () => {
 		const { publicKey, privateKey } = await generateKeyPair("RS256", {
@@ -39,9 +47,12 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 		server = createServer((req, res) => {
 			const path = (req.url ?? "/").split("?")[0];
 			if (path === "/redirecting-token" || path === "/redirecting-jwks") {
+				// `redirectHostUrl` is `localhost` while the suite calls the
+				// server through `127.0.0.1`, so this is a different-host
+				// redirect even though both resolve to the same listener.
 				const target =
 					path === "/redirecting-jwks" ? "/internal-jwks" : "/internal-token";
-				res.writeHead(302, { location: `${baseUrl}${target}` });
+				res.writeHead(302, { location: `${redirectHostUrl}${target}` });
 				res.end();
 				return;
 			}
@@ -62,6 +73,43 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 				res.end(JSON.stringify({ keys: [publicJWK] }));
 				return;
 			}
+			if (path === "/appliance-token") {
+				res.writeHead(307, {
+					location: `${baseUrl}/appliance-token-step2`,
+					"set-cookie": "trace=step1; Path=/; HttpOnly",
+				});
+				res.end();
+				return;
+			}
+			if (path === "/appliance-token-step2") {
+				// Record whether the client sent the first trace cookie back.
+				applianceStep2Cookie = req.headers.cookie ?? "";
+				res.writeHead(307, {
+					location: `${baseUrl}/appliance-token-final`,
+					"set-cookie": "stamp=step2; Path=/",
+				});
+				res.end();
+				return;
+			}
+			if (path === "/appliance-token-final") {
+				let body = "";
+				req.on("data", (chunk) => {
+					body += chunk;
+				});
+				req.on("end", () => {
+					applianceFinalMethod = req.method ?? "";
+					applianceFinalBody = body;
+					applianceFinalCookie = req.headers.cookie ?? "";
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(
+						JSON.stringify({
+							access_token: "appliance-token-value",
+							token_type: "Bearer",
+						}),
+					);
+				});
+				return;
+			}
 			res.writeHead(404);
 			res.end();
 		});
@@ -71,6 +119,7 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 		);
 		const { port } = server.address() as AddressInfo;
 		baseUrl = `http://127.0.0.1:${port}`;
+		redirectHostUrl = `http://localhost:${port}`;
 	});
 
 	afterAll(async () => {
@@ -79,9 +128,13 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 
 	beforeEach(() => {
 		internalHit = false;
+		applianceStep2Cookie = "";
+		applianceFinalMethod = "";
+		applianceFinalBody = "";
+		applianceFinalCookie = "";
 	});
 
-	it("sanity: a client that follows redirects does reach the internal endpoint", async () => {
+	it("sanity: a client that follows redirects does reach the other host", async () => {
 		const response = await fetch(`${baseUrl}/redirecting-token`, {
 			redirect: "follow",
 		});
@@ -89,7 +142,7 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 		expect(internalHit).toBe(true);
 	});
 
-	it("validateAuthorizationCode rejects the redirect and never connects to the internal host", async () => {
+	it("validateAuthorizationCode rejects a different-host redirect and never connects to it", async () => {
 		await expect(
 			validateAuthorizationCode({
 				code: "auth-code",
@@ -101,7 +154,7 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 		expect(internalHit).toBe(false);
 	});
 
-	it("refreshAccessToken rejects the redirect and never connects to the internal host", async () => {
+	it("refreshAccessToken rejects a different-host redirect and never connects to it", async () => {
 		await expect(
 			refreshAccessToken({
 				refreshToken: "refresh-token",
@@ -112,7 +165,7 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 		expect(internalHit).toBe(false);
 	});
 
-	it("clientCredentialsToken rejects the redirect and never connects to the internal host", async () => {
+	it("clientCredentialsToken rejects a different-host redirect and never connects to it", async () => {
 		await expect(
 			clientCredentialsToken({
 				options: { clientId: "client", clientSecret: "secret" },
@@ -123,10 +176,27 @@ describe("server-side OAuth fetches never follow a redirect to an internal host"
 		expect(internalHit).toBe(false);
 	});
 
-	it("validateToken (JWKS) rejects the redirect and never connects to the internal host", async () => {
+	it("validateToken (JWKS) rejects a different-host redirect and never connects to it", async () => {
 		await expect(
 			validateToken(signedToken, `${baseUrl}/redirecting-jwks`),
 		).rejects.toThrow(/refuse redirects to prevent SSRF/);
 		expect(internalHit).toBe(false);
+	});
+
+	it("follows same-host redirects, replaying the POST and sending Set-Cookie cookies back", async () => {
+		const tokens = await validateAuthorizationCode({
+			code: "auth-code",
+			redirectURI: `${baseUrl}/callback`,
+			options: { clientId: "client", clientSecret: "secret" },
+			tokenEndpoint: `${baseUrl}/appliance-token`,
+		});
+
+		expect(tokens.accessToken).toBe("appliance-token-value");
+		expect(applianceStep2Cookie).toContain("trace=step1");
+		expect(applianceFinalMethod).toBe("POST");
+		expect(applianceFinalBody).toContain("grant_type=authorization_code");
+		expect(applianceFinalBody).toContain("code=auth-code");
+		expect(applianceFinalCookie).toContain("trace=step1");
+		expect(applianceFinalCookie).toContain("stamp=step2");
 	});
 });

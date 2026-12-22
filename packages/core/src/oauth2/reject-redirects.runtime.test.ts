@@ -72,4 +72,44 @@ describe("server-side OAuth fetch refuses redirects via real betterFetch", () =>
 			fetchRefusingRedirects("https://idp.example/token", { throw: true }),
 		).rejects.toThrow(/refuse redirects to prevent SSRF/);
 	});
+
+	it("follows a same-host redirect from the token endpoint and sends the trace cookie", async () => {
+		mockedFetch
+			.mockResolvedValueOnce(
+				new Response("", {
+					status: 307,
+					headers: [
+						["location", "/token-final"],
+						["set-cookie", "trace=abc; Path=/"],
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						access_token: "refreshed-token",
+						token_type: "Bearer",
+					}),
+					{
+						status: 200,
+						headers: { "content-type": "application/json" },
+					},
+				),
+			);
+
+		const tokens = await refreshAccessToken({
+			refreshToken: "refresh-token",
+			options: { clientId: "client", clientSecret: "secret" },
+			tokenEndpoint: "https://idp.example/token",
+		});
+
+		expect(tokens.accessToken).toBe("refreshed-token");
+		expect(mockedFetch).toHaveBeenCalledTimes(2);
+		expect(String(mockedFetch.mock.calls[1]?.[0])).toBe(
+			"https://idp.example/token-final",
+		);
+		const init = mockedFetch.mock.calls[1]?.[1] as RequestInit;
+		expect(init.method).toBe("POST");
+		expect(new Headers(init.headers).get("cookie")).toContain("trace=abc");
+	});
 });

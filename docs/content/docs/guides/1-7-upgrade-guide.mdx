@@ -438,11 +438,11 @@ A custom client-authentication method registered through the extension surface c
 
 **What to do:** companion plugins that added a client-authentication method should rely on the server-resolved client rather than returning their own client decision.
 
-### Server-side OAuth requests refuse redirects
+### Server-side OAuth requests refuse cross-host redirects
 
-Better Auth now refuses HTTP redirects on the server-side OAuth requests it makes: token exchange, token refresh, client credentials, token introspection, and JWKS requests. Conformant OAuth providers answer these endpoints directly and do not redirect.
+Better Auth refuses HTTP redirects to a different host on the server-side OAuth requests it makes: token exchange, token refresh, client credentials, token introspection, JWKS, and OIDC discovery requests. A same-host redirect (for example, from a security appliance in front of the provider) is followed with the original method, body and headers, and cookies set on the redirect response are sent on the follow-up request. Redirects that change host, downgrade HTTPS to HTTP, or cannot be read are refused. Discovery configured with `discoveryHeaders` only follows same-origin redirects so the headers are never sent to another origin.
 
-**What to do:** nothing for standard providers. If a custom provider endpoint redirects, make it return the final response directly.
+**What to do:** nothing for standard providers. If a custom provider endpoint redirects to another host, make it return the final response directly or point the configuration at the final endpoint URL.
 
 ### PKCE requirements for confidential and OIDC clients
 
